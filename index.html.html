@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Alien Invasion AR</title>
+<meta name="claude:search" content="A camera-based augmented reality shooter. Your webcam is the background, your hand is the gun: aim with a finger gun, fire by dropping your thumb, and switch weapons with finger counts. Shoot waves of aliens. Similar to a hand-tracking VR arcade shooter.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<style>
+:root{color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#05070d;--fg:#e8f4ff;--acc:#4dffb0;--bad:#ff4d6d}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+#wrap{position:relative;width:100%;height:100%}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair}
+#video{position:absolute;opacity:0;pointer-events:none;width:1px;height:1px}
+#overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(5,7,13,.82);padding:16px;overflow:auto}
+.card{max-width:520px;text-align:center}
+h1{margin:0 0 6px;font-size:clamp(28px,6vw,44px);color:var(--acc);letter-spacing:1px}
+p{margin:6px 0;line-height:1.45;color:#b9c9dc}
+ul{text-align:left;margin:12px auto;padding-left:20px;color:#d3e2f3;line-height:1.6;font-size:15px}
+button{background:var(--acc);color:#03130c;border:0;border-radius:10px;padding:14px 28px;font-size:18px;font-weight:700;cursor:pointer;margin:6px}
+button.alt{background:#1b2638;color:var(--fg)}
+#status{margin-top:10px;font-size:13px;color:#ffd166;min-height:18px}
+</style>
+</head>
+<body>
+<div id="wrap">
+<video id="video" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="overlay"><div class="card">
+<h1>👽 ALIEN INVASION AR</h1>
+<p>Your camera is the battlefield. Your hand is the weapon.</p>
+<ul>
+<li><b>Aim:</b> make a finger gun (only your index finger out)</li>
+<li><b>Fire:</b> drop your thumb onto your middle finger</li>
+<li><b>Switch weapon:</b> show 1, 2 or 3 fingers with your other hand (left side of the screen). With one hand, hold an open palm to cycle.</li>
+<li>Weapons: 1 Pistol · 2 Shotgun · 3 Plasma rifle (hold to auto-fire)</li>
+</ul>
+<button id="startCam">Start with camera</button>
+<button id="startMouse" class="alt">Play with mouse</button>
+<div id="status"></div>
+<p style="font-size:12px">Mouse mode: move to aim, click to fire, keys 1–3 switch weapons. Video stays on your device.</p>
+</div></div>
+</div>
+<script>
+const cv=document.getElementById('c'),ctx=cv.getContext('2d'),video=document.getElementById('video');
+const overlay=document.getElementById('overlay'),statusEl=document.getElementById('status');
+let W=0,H=0,DPR=1;
+function resize(){DPR=Math.min(devicePixelRatio||1,2);W=cv.clientWidth;H=cv.clientHeight;cv.width=W*DPR;cv.height=H*DPR;ctx.setTransform(DPR,0,0,DPR,0,0)}
+addEventListener('resize',resize);resize();
+
+const WEAPONS=[
+ {name:'PISTOL',color:'#4dffb0',cd:320,dmg:1,rad:0,auto:false},
+ {name:'SHOTGUN',color:'#ffb84d',cd:850,dmg:2,rad:110,auto:false},
+ {name:'PLASMA RIFLE',color:'#b04dff',cd:110,dmg:.5,rad:0,auto:true}
+];
+let weapon=0,mode='menu',useCam=false,score=0,hp=100,wave=1,aliens=[],parts=[],flash=0,lastShot=0,spawnT=0,killsInWave=0,msg='',msgT=0;
+let aim={x:W/2,y:H/2,vis:false},firing=false,wasFiring=false,cycleHold=0,selHold=0,selLast=0,hands=[];
+let mouse={x:W/2,y:H/2,down:false};
+
+// ---------- audio ----------
+let ac=null;
+function beep(f,d,type,v){try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();const o=ac.createOscillator(),g=ac.createGain();o.type=type||'square';o.frequency.value=f;g.gain.value=v||.05;o.connect(g);g.connect(ac.destination);o.start();g.gain.exponentialRampToValueAtTime(.0001,ac.currentTime+d);o.stop(ac.currentTime+d)}catch(e){}}
+
+// ---------- aliens ----------
+function spawn(){
+ const brute=Math.random()<Math.min(.15+wave*.06,.5);
+ aliens.push({x:.12+Math.random()*.76,y:.2+Math.random()*.6,s:.12,v:(.035+wave*.006)*(brute?.7:1)/ 1000*1,brute,hp:brute?4:1,max:brute?4:1,wob:Math.random()*6,hit:0});
+}
+function radius(a){return Math.min(W,H)*(a.brute?.16:.11)*a.s*1.6}
+function drawAlien(a,t){
+ const x=a.x*W+Math.sin(t/400+a.wob)*12*a.s,y=a.y*H+Math.cos(t/500+a.wob)*8*a.s,r=radius(a);
+ ctx.save();ctx.translate(x,y);
+ const col=a.hit>0?'#fff':(a.brute?'#9b5de5':'#3ddc84');
+ ctx.strokeStyle=col;ctx.lineWidth=Math.max(2,r*.06);
+ [-1,1].forEach(d=>{ctx.beginPath();ctx.moveTo(d*r*.4,-r*.7);ctx.quadraticCurveTo(d*r*.9,-r*1.3,d*r*.7,-r*1.5);ctx.stroke();ctx.fillStyle=a.brute?'#ff4d6d':'#ffe14d';ctx.beginPath();ctx.arc(d*r*.7,-r*1.5,r*.1,0,7);ctx.fill()});
+ ctx.fillStyle=col;ctx.beginPath();ctx.ellipse(0,0,r*.85,r,0,0,7);ctx.fill();
+ ctx.fillStyle='#050505';
+ [-1,1].forEach(d=>{ctx.beginPath();ctx.ellipse(d*r*.38,-r*.1,r*.28,r*.4,d*.5,0,7);ctx.fill();ctx.fillStyle='#ff2d55';ctx.beginPath();ctx.arc(d*r*.38,-r*.1,r*.07,0,7);ctx.fill();ctx.fillStyle='#050505'});
+ ctx.beginPath();ctx.ellipse(0,r*.55,r*.22,r*.08,0,0,7);ctx.fill();
+ if(a.max>1){ctx.fillStyle='rgba(0,0,0,.6)';ctx.fillRect(-r*.7,r*1.15,r*1.4,6);ctx.fillStyle='#ff4d6d';ctx.fillRect(-r*.7,r*1.15,r*1.4*Math.max(a.hp,0)/a.max,6)}
+ ctx.restore();a._x=x;a._y=y;a._r=r;
+}
+function boom(x,y,c,n){for(let i=0;i<n;i++){const an=Math.random()*6.28,sp=1+Math.random()*5;parts.push({x,y,vx:Math.cos(an)*sp,vy:Math.sin(an)*sp,l:1,c})}}
+
+// ---------- shooting ----------
+function shoot(x,y){
+ const now=performance.now(),w=WEAPONS[weapon];
+ if(now-lastShot<w.cd)return;lastShot=now;
+ beep(weapon==1?90:weapon==2?520:260,.12,weapon==2?'sawtooth':'square',.07);
+ boom(x,y,w.color,weapon==1?18:6);flash=.12;
+ const sorted=aliens.filter(a=>a._r).sort((p,q)=>q.s-p.s);
+ let targets=[];
+ if(w.rad){targets=sorted.filter(a=>Math.hypot(a._x-x,a._y-y)<a._r+w.rad)}
+ else{const t=sorted.find(a=>Math.hypot(a._x-x,a._y-y)<a._r*1.05);if(t)targets=[t]}
+ targets.forEach(a=>{a.hp-=w.dmg;a.hit=.1;if(a.hp<=0&&!a.dead){a.dead=true;score+=a.brute?50:10;killsInWave++;boom(a._x,a._y,a.brute?'#9b5de5':'#3ddc84',30);beep(140,.25,'sawtooth',.08)}});
+ aliens=aliens.filter(a=>!a.dead);
+ if(killsInWave>=8+wave*2){wave++;killsInWave=0;msg='WAVE '+wave;msgT=2}
+}
+
+// ---------- hand tracking ----------
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y)}
+function ext(l,tip,pip){return dist(l[tip],l[0])>dist(l[pip],l[0])*1.08}
+let cover={sc:1,ox:0,oy:0,vw:1,vh:1};
+function mapPt(p){return{x:W-(p.x*cover.vw*cover.sc+cover.ox),y:p.y*cover.vh*cover.sc+cover.oy}}
+function onResults(r){
+ hands=(r.multiHandLandmarks||[]).map(l=>({l,pts:l.map(mapPt),e:[ext(l,8,6),ext(l,12,10),ext(l,16,14),ext(l,20,18)]}));
+}
+function processHands(dt){
+ aim.vis=false;firing=false;
+ if(!hands.length)return;
+ let aimH=null,selH=null;
+ if(hands.length>=2){
+  const s=hands.slice().sort((a,b)=>a.pts[0].x-b.pts[0].x);selH=s[0];aimH=s[1];
+ }else aimH=hands[0];
+ const gun=h=>h.e[0]&&!h.e[1]&&!h.e[2]&&!h.e[3];
+ const count=h=>h.e.filter(Boolean).length;
+ if(selH){
+  const c=count(selH);
+  if(c>=1&&c<=3&&c-1!==weapon){selHold+=dt;if(selHold>.35){weapon=c-1;msg=WEAPONS[weapon].name;msgT=1.2;beep(700,.1,'triangle',.06);selHold=0}}else selHold=0;
+ }
+ if(aimH){
+  const open=count(aimH)==4;
+  if(!selH){ if(open){cycleHold+=dt;if(cycleHold>.8){weapon=(weapon+1)%3;msg=WEAPONS[weapon].name;msgT=1.2;beep(700,.1,'triangle',.06);cycleHold=-.6}}else cycleHold=Math.min(0,cycleHold)<0?Math.min(0,cycleHold+dt):0 }
+  if(gun(aimH)||(!open&&aimH.e[0])){
+   const p=aimH.pts[8];aim.x+=(p.x-aim.x)*.5;aim.y+=(p.y-aim.y)*.5;aim.vis=true;
+   const palm=dist(aimH.l[0],aimH.l[9])||.1,d=dist(aimH.l[4],aimH.l[9])/palm;
+   firing=wasFiring?d<.7:d<.5;
+  }
+ }
+}
+
+// ---------- main loop ----------
+let last=performance.now(),busy=false,handsModel=null,camReady=false;
+function drawBg(){
+ if(useCam&&video.videoWidth){
+  const vw=video.videoWidth,vh=video.videoHeight,sc=Math.max(W/vw,H/vh);
+  cover={sc,vw,vh,ox:(W-vw*sc)/2,oy:(H-vh*sc)/2};
+  ctx.save();ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(video,cover.ox,cover.oy,vw*sc,vh*sc);ctx.restore();
+  ctx.fillStyle='rgba(0,20,40,.25)';ctx.fillRect(0,0,W,H);
+ }else{const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#0a1230');g.addColorStop(1,'#1b0b2e');ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#fff';for(let i=0;i<60;i++){ctx.globalAlpha=.3+.3*Math.sin(i+last/700);ctx.fillRect((i*137.5)%W,(i*71.3)%H,2,2)}ctx.globalAlpha=1}
+}
+function frame(now){
+ const dt=Math.min((now-last)/1000,.05);last=now;
+ drawBg();
+ if(useCam&&camReady&&!busy&&handsModel&&video.readyState>=2){busy=true;handsModel.send({image:video}).catch(()=>{}).finally(()=>busy=false)}
+ if(mode==='play'){
+  if(useCam){processHands(dt)}else{aim.x=mouse.x;aim.y=mouse.y;aim.vis=true;firing=mouse.down}
+  spawnT-=dt;if(spawnT<=0){spawn();spawnT=Math.max(.5,2.2-wave*.18)}
+  aliens.forEach(a=>{a.s+=a.v*dt*1000*.9/ (a.brute?1.1:1)*.45;if(a.hit>0)a.hit-=dt});
+  for(const a of aliens){if(a.s>=1){a.dead=true;hp-=a.brute?25:12;flash=.4;beep(80,.3,'sawtooth',.1);boom(a.x*W,a.y*H,'#ff4d6d',20)}}
+  aliens=aliens.filter(a=>!a.dead);
+  aliens.sort((p,q)=>p.s-q.s).forEach(a=>drawAlien(a,now));
+  if(aim.vis){
+   const w=WEAPONS[weapon];
+   if(firing&&(w.auto||!wasFiring))shoot(aim.x,aim.y);
+  }
+  wasFiring=firing;
+  if(hp<=0){hp=0;mode='over';showOver()}
+ }
+ // particles
+ parts.forEach(p=>{p.x+=p.vx;p.y+=p.vy;p.l-=.03;ctx.globalAlpha=Math.max(p.l,0);ctx.fillStyle=p.c;ctx.fillRect(p.x,p.y,4,4)});ctx.globalAlpha=1;parts=parts.filter(p=>p.l>0);
+ // hands skeleton
+ if(useCam&&mode!=='menu'){hands.forEach(h=>{ctx.fillStyle='rgba(77,255,176,.7)';h.pts.forEach(p=>{ctx.beginPath();ctx.arc(p.x,p.y,3,0,7);ctx.fill()})})}
+ // crosshair
+ if(mode==='play'&&aim.vis){const c=WEAPONS[weapon].color,r=firing?18:26;ctx.strokeStyle=c;ctx.lineWidth=3;ctx.beginPath();ctx.arc(aim.x,aim.y,r,0,7);ctx.moveTo(aim.x-r-10,aim.y);ctx.lineTo(aim.x-r+8,aim.y);ctx.moveTo(aim.x+r-8,aim.y);ctx.lineTo(aim.x+r+10,aim.y);ctx.moveTo(aim.x,aim.y-r-10);ctx.lineTo(aim.x,aim.y-r+8);ctx.moveTo(aim.x,aim.y+r-8);ctx.lineTo(aim.x,aim.y+r+10);ctx.stroke()}
+ // hud
+ if(mode==='play'||mode==='over'){
+  ctx.fillStyle='rgba(0,0,0,.5)';ctx.fillRect(10,10,230,64);
+  ctx.fillStyle='#e8f4ff';ctx.font='bold 16px system-ui';ctx.textAlign='left';
+  ctx.fillText('SCORE '+score+'   WAVE '+wave,20,32);
+  ctx.fillStyle='#333';ctx.fillRect(20,42,200,12);ctx.fillStyle=hp>40?'#4dffb0':'#ff4d6d';ctx.fillRect(20,42,2*hp,12);
+  ctx.fillStyle='#e8f4ff';ctx.font='12px system-ui';ctx.fillText('HEALTH',20,68);
+  const bw=Math.min(110,(W-30)/3);
+  WEAPONS.forEach((w,i)=>{const x=W/2-bw*1.5+i*bw;ctx.fillStyle=i===weapon?w.color:'rgba(0,0,0,.5)';ctx.fillRect(x+3,H-54,bw-6,40);ctx.fillStyle=i===weapon?'#03130c':'#b9c9dc';ctx.font='bold 12px system-ui';ctx.textAlign='center';ctx.fillText((i+1)+' '+w.name,x+bw/2,H-30)});
+  if(msgT>0){msgT-=dt;ctx.globalAlpha=Math.min(msgT,1);ctx.fillStyle='#fff';ctx.font='bold 38px system-ui';ctx.textAlign='center';ctx.fillText(msg,W/2,H/2-80);ctx.globalAlpha=1}
+ }
+ if(flash>0){ctx.fillStyle='rgba(255,255,255,'+Math.min(flash,.4)+')';ctx.fillRect(0,0,W,H);flash-=dt}
+ requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---------- start / over ----------
+function begin(){score=0;hp=100;wave=1;killsInWave=0;aliens=[];parts=[];weapon=0;spawnT=1;mode='play';overlay.style.display='none';msg='WAVE 1';msgT=2;try{ac=ac||new (window.AudioContext||window.webkitAudioContext)()}catch(e){}}
+function showOver(){overlay.style.display='flex';overlay.querySelector('.card').innerHTML='<h1 style="color:#ff4d6d">EARTH FELL</h1><p>Final score: <b>'+score+'</b> · Reached wave '+wave+'</p><button id="again">Play again</button>';
+ document.getElementById('again').onclick=()=>{overlay.style.display='none';begin()}}
+document.getElementById('startMouse').onclick=()=>{useCam=false;begin()};
+document.getElementById('startCam').onclick=async()=>{
+ statusEl.textContent='Requesting camera…';
+ try{
+  const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:960},height:{ideal:540}},audio:false});
+  video.srcObject=stream;await video.play();
+  statusEl.textContent='Loading hand tracking (first load takes a few seconds)…';
+  if(typeof Hands==='undefined')throw new Error('Hand tracking library could not load');
+  handsModel=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});
+  handsModel.setOptions({maxNumHands:2,modelComplexity:0,minDetectionConfidence:.6,minTrackingConfidence:.5});
+  handsModel.onResults(onResults);
+  await handsModel.initialize();
+  camReady=true;useCam=true;begin();
+ }catch(e){
+  console.error(e);useCam=false;camReady=false;
+  statusEl.textContent='Camera or hand tracking unavailable here ('+(e.message||e.name)+'). You can still play with the mouse.';
+ }
+};
+cv.addEventListener('pointermove',e=>{const r=cv.getBoundingClientRect();mouse.x=e.clientX-r.left;mouse.y=e.clientY-r.top});
+cv.addEventListener('pointerdown',e=>{mouse.down=true;const r=cv.getBoundingClientRect();mouse.x=e.clientX-r.left;mouse.y=e.clientY-r.top});
+addEventListener('pointerup',()=>mouse.down=false);
+addEventListener('keydown',e=>{if(['1','2','3'].includes(e.key)){weapon=+e.key-1;msg=WEAPONS[weapon].name;msgT=1.2}});
+</script>
+</body>
+</html>
